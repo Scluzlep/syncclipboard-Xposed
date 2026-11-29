@@ -1,6 +1,6 @@
 # SyncClipboard Xposed (`com.scluzlep.syncclipboard`)
 
-面向 Android 9–17（LSPosed / **libxposed API 102**）的无感后台剪贴板同步模块，完整兼容 **SyncClipboard v3.3.4** 官方服务端（SignalR + HTTP 历史记录 + `Title`/`Tags` + `X-SyncClipboard-Transfer-Data-Hash`）及标准 WebDAV 服务端，并支持类似 Mihomo 的单活多节点策略调度。
+面向 Android 9–17（LSPosed / **libxposed API 102**）的无感后台剪贴板同步模块，完整兼容 **SyncClipboard v3.3.5** 官方服务端（SignalR + HTTP 历史记录 + `Title`/`Tags` + `X-SyncClipboard-Transfer-Data-Hash` + 高频剪贴板变更防抖取消）及标准 WebDAV 服务端，并支持类似 Mihomo 的单活多节点策略调度与应用内 GitHub Release 校验更新。
 
 ## 核心特性
 
@@ -10,7 +10,7 @@
   - 息屏即断开可选延迟默认为 `0`（保持长连接），同步事务期间使用有界 `PARTIAL_WAKE_LOCK`（最长 15s），写回剪贴板时自动附加 `SUPPRESS_CLIPBOARD_OVERLAY` 防止息屏亮屏弹窗。
 - **默认开启系统通知验证码（OTP）捕获**：
   - 无需申请 `RECEIVE_SMS`，在 `system_server` 通知入队阶段前置识别 4–8 位验证码并脱敏日志、标记 `EXTRA_IS_SENSITIVE`，并与剪贴板监听共享 10s SHA-256 去重缓存，防止点击“复制验证码”时重复上传。
-- **完整 SyncClipboard v3.3.4 协议兼容**：
+- **完整 SyncClipboard v3.3.5 协议兼容**：
   - 支持 `Text`（`<= 10240` 内联、`> 10240` 无 BOM UTF-8 `.txt` 传输）、`Image`（含 `File` 扩展名自动识别及 `FileProvider` 写回）、`File`、`Group`（`.zip` 多文件打包与 UTF-8 字节序哈希校验）。
   - 支持 `/api/capabilities`（404 回退 `/api/version >= 3.1.1`）、`POST /api/history/query`、`POST /api/history`（`data` 末尾分片 + `X-SyncClipboard-Transfer-Data-Hash`）、`PATCH /api/history/{type}/{hash}`（精确区分 `tags` 省略与显式清空 `[]` 及 409 冲突处理）、`GET /api/history/{Type}-{Hash}/data`、`DELETE /api/history/clear`。
   - 支持 SignalR `/SyncClipboardHub`（JSON v1 + 15s 心跳）与 WebDAV（`PROPFIND` / `MKCOL` / `PUT` / `GET` / `ETag`）。

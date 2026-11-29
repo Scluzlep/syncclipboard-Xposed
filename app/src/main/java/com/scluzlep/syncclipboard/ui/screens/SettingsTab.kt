@@ -16,12 +16,16 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -40,6 +44,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.scluzlep.syncclipboard.BuildConfig
 import com.scluzlep.syncclipboard.model.PaletteStyleOption
 import com.scluzlep.syncclipboard.model.ThemeMode
@@ -49,6 +56,7 @@ import com.scluzlep.syncclipboard.ui.theme.paletteStyleDescription
 import com.scluzlep.syncclipboard.ui.theme.paletteStyleLabel
 import com.scluzlep.syncclipboard.ui.theme.themeModeLabel
 import com.scluzlep.syncclipboard.ui.viewmodel.MainViewModel
+import com.scluzlep.syncclipboard.ui.viewmodel.UpdateUiState
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
@@ -59,9 +67,13 @@ import top.yukonga.miuix.kmp.basic.ScrollBehavior
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Surface
 import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import java.util.Locale
+import kotlin.math.roundToInt
 
 private const val GITHUB_REPO_URL = "https://github.com/Scluzlep/syncclipboard-Xposed"
+private const val GITHUB_RELEASES_URL = "https://github.com/Scluzlep/syncclipboard-Xposed/releases"
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -74,7 +86,19 @@ fun SettingsTab(
     val uriHandler = LocalUriHandler.current
     val cfg by viewModel.configFlow.collectAsState()
     val svc by viewModel.xposedServiceState.collectAsState()
+    val updateState by viewModel.updateState.collectAsState()
     val actionFeedback by viewModel.actionFeedback.collectAsState()
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshInstallPermissionState()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val colors = MiuixTheme.colorScheme
     val statusColors = SyncThemeExtras.statusColors
@@ -517,6 +541,26 @@ fun SettingsTab(
             }
         }
 
+        item(key = "update_title") {
+            SmallTitle(
+                text = "版本更新",
+                insideMargin = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
+            )
+        }
+
+        item(key = "update_card") {
+            AppUpdateCard(
+                updateState = updateState,
+                onCheckUpdates = viewModel::checkForUpdates,
+                onStartDownload = viewModel::startUpdateDownload,
+                onCancelDownload = viewModel::cancelUpdateDownload,
+                onInstallOrGrant = viewModel::installDownloadedUpdateOrRequestPermission,
+                onOpenReleasesPage = { url ->
+                    runCatching { uriHandler.openUri(url) }
+                }
+            )
+        }
+
         item(key = "about_title") {
             SmallTitle(
                 text = "关于",
@@ -634,6 +678,315 @@ fun SettingsTab(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun AppUpdateCard(
+    updateState: UpdateUiState,
+    onCheckUpdates: () -> Unit,
+    onStartDownload: () -> Unit,
+    onCancelDownload: () -> Unit,
+    onInstallOrGrant: () -> Unit,
+    onOpenReleasesPage: (String) -> Unit
+) {
+    val colors = MiuixTheme.colorScheme
+    val statusColors = SyncThemeExtras.statusColors
+
+    val (badgeText, badgeBg, badgeFg) = when (updateState) {
+        UpdateUiState.Idle -> Triple("点击检查", statusColors.neutralContainer, statusColors.onNeutralContainer)
+        UpdateUiState.Checking -> Triple("检查中", statusColors.infoContainer, statusColors.onInfoContainer)
+        is UpdateUiState.UpToDate -> Triple("已是最新", statusColors.okContainer, statusColors.onOkContainer)
+        is UpdateUiState.UpdateAvailable -> Triple(
+            "有新版本 ${updateState.result.latest.tagName}",
+            colors.primaryContainer,
+            colors.onPrimaryContainer
+        )
+        is UpdateUiState.Downloading -> {
+            val pct = (updateState.progressFraction * 100f).roundToInt().coerceIn(0, 100)
+            Triple("下载中 $pct%", statusColors.infoContainer, statusColors.onInfoContainer)
+        }
+        is UpdateUiState.ReadyToInstall -> Triple("SHA-256 校验通过", statusColors.okContainer, statusColors.onOkContainer)
+        is UpdateUiState.Error -> Triple("更新异常", statusColors.errorContainer, statusColors.onErrorContainer)
+    }
+
+    val releaseInfo = when (updateState) {
+        is UpdateUiState.UpToDate -> updateState.result.latest
+        is UpdateUiState.UpdateAvailable -> updateState.result.latest
+        is UpdateUiState.Downloading -> updateState.release
+        is UpdateUiState.ReadyToInstall -> updateState.release
+        is UpdateUiState.Error -> updateState.latestRelease
+        UpdateUiState.Idle, UpdateUiState.Checking -> null
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        insideMargin = PaddingValues(16.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "当前版本 v${BuildConfig.VERSION_NAME}",
+                    style = MiuixTheme.textStyles.title4,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.onSurfaceContainer
+                )
+                Text(
+                    text = "Build ${BuildConfig.VERSION_CODE} · GitHub Releases 自动校验",
+                    style = MiuixTheme.textStyles.footnote1,
+                    color = colors.onSurfaceVariantSummary
+                )
+            }
+            SyncStatusBadge(
+                text = badgeText,
+                containerColor = badgeBg,
+                contentColor = badgeFg
+            )
+        }
+
+        if (releaseInfo != null) {
+            Spacer(modifier = Modifier.height(10.dp))
+            HorizontalDivider(thickness = 0.5.dp, color = colors.dividerLine)
+            Spacer(modifier = Modifier.height(10.dp))
+
+            SyncKeyValueRow(label = "最新版本", value = releaseInfo.tagName)
+            if (releaseInfo.apkSizeBytes > 0L) {
+                Spacer(modifier = Modifier.height(4.dp))
+                SyncKeyValueRow(
+                    label = "安装包",
+                    value = "${releaseInfo.apkName} · ${formatApkSize(releaseInfo.apkSizeBytes)}"
+                )
+            }
+            val shaLabel = when {
+                updateState is UpdateUiState.ReadyToInstall -> "已通过 64 位 SHA-256 校验"
+                !releaseInfo.sha256SumsUrl.isNullOrBlank() -> "将使用 SHA256SUMS.txt 严格校验"
+                !releaseInfo.assetSha256Hex.isNullOrBlank() -> "将使用 Release Digest SHA-256 校验"
+                else -> "缺少 SHA-256 校验信息（安全拦截安装）"
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            SyncKeyValueRow(
+                label = "完整性校验",
+                value = shaLabel,
+                valueColor = if (updateState is UpdateUiState.ReadyToInstall) {
+                    statusColors.ok
+                } else {
+                    colors.onSurfaceContainer
+                }
+            )
+        }
+
+        if (updateState is UpdateUiState.Downloading) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(colors.surfaceVariant)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(updateState.progressFraction.coerceIn(0.02f, 1f))
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(colors.primary)
+                )
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            val totalLabel = if (updateState.totalBytes > 0L) {
+                formatApkSize(updateState.totalBytes)
+            } else {
+                "未知大小"
+            }
+            Text(
+                text = "已下载 ${formatApkSize(updateState.downloadedBytes)} / $totalLabel",
+                style = MiuixTheme.textStyles.footnote2,
+                color = colors.onSurfaceVariantSummary
+            )
+        }
+
+        if (releaseInfo != null && releaseInfo.notes.isNotBlank() &&
+            (updateState is UpdateUiState.UpdateAvailable || updateState is UpdateUiState.ReadyToInstall)
+        ) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = SyncInnerShape,
+                color = colors.surfaceVariant
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 150.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "更新说明",
+                        style = MiuixTheme.textStyles.footnote1,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.onSurfaceContainer
+                    )
+                    Text(
+                        text = releaseInfo.notes.trim(),
+                        style = MiuixTheme.textStyles.footnote2,
+                        color = colors.onSurfaceVariantSummary
+                    )
+                }
+            }
+        }
+
+        if (updateState is UpdateUiState.Error) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = SyncInnerShape,
+                color = statusColors.errorContainer
+            ) {
+                Text(
+                    text = updateState.message,
+                    modifier = Modifier.padding(10.dp),
+                    style = MiuixTheme.textStyles.footnote1,
+                    color = statusColors.onErrorContainer
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+        when (updateState) {
+            UpdateUiState.Idle,
+            UpdateUiState.Checking,
+            is UpdateUiState.UpToDate -> {
+                Button(
+                    onClick = onCheckUpdates,
+                    enabled = updateState !is UpdateUiState.Checking,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColorsPrimary()
+                ) {
+                    Text(
+                        text = if (updateState is UpdateUiState.Checking) "正在检查更新…" else "检查更新",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.onPrimary
+                    )
+                }
+            }
+
+            is UpdateUiState.UpdateAvailable -> {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = onCheckUpdates,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(
+                            color = colors.secondaryContainer,
+                            contentColor = colors.onSecondaryContainer
+                        )
+                    ) {
+                        Text("重新检查", fontSize = 13.sp, color = colors.onSecondaryContainer)
+                    }
+                    Button(
+                        onClick = onStartDownload,
+                        modifier = Modifier.weight(1.2f),
+                        colors = ButtonDefaults.buttonColorsPrimary()
+                    ) {
+                        Text(
+                            text = "下载并更新",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.onPrimary
+                        )
+                    }
+                }
+            }
+
+            is UpdateUiState.Downloading -> {
+                Button(
+                    onClick = onCancelDownload,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(
+                        color = statusColors.warningContainer,
+                        contentColor = statusColors.onWarningContainer
+                    )
+                ) {
+                    Text(
+                        text = "取消下载",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = statusColors.onWarningContainer
+                    )
+                }
+            }
+
+            is UpdateUiState.ReadyToInstall -> {
+                Button(
+                    onClick = onInstallOrGrant,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColorsPrimary()
+                ) {
+                    Text(
+                        text = if (updateState.canInstallPackages) "立即安装" else "授权安装未知应用",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.onPrimary
+                    )
+                }
+            }
+
+            is UpdateUiState.Error -> {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = onCheckUpdates,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(
+                            color = colors.secondaryContainer,
+                            contentColor = colors.onSecondaryContainer
+                        )
+                    ) {
+                        Text("检查更新", fontSize = 13.sp, color = colors.onSecondaryContainer)
+                    }
+                    if (updateState.latestRelease != null) {
+                        Button(
+                            onClick = onStartDownload,
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColorsPrimary()
+                        ) {
+                            Text("下载并更新", fontSize = 13.sp, color = colors.onPrimary)
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End
+        ) {
+            TextButton(
+                text = "打开 Release 页面",
+                onClick = { onOpenReleasesPage(releaseInfo?.htmlUrl?.takeIf { it.isNotBlank() } ?: GITHUB_RELEASES_URL) },
+                insideMargin = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+            )
+        }
+    }
+}
+
+private fun formatApkSize(bytes: Long): String {
+    return when {
+        bytes >= 1024L * 1024L -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
+        bytes >= 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+        else -> "$bytes B"
     }
 }
 

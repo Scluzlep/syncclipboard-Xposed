@@ -51,12 +51,15 @@ import com.scluzlep.syncclipboard.selector.NetworkSnapshot
 import com.scluzlep.syncclipboard.selector.NodeProber
 import com.scluzlep.syncclipboard.selector.NodeSelector
 import com.scluzlep.syncclipboard.service.XposedServiceBridge
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -76,6 +79,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 interface NodeSessionTransport : AutoCloseable {
@@ -239,7 +243,54 @@ class DefaultNodeTransportFactory : NodeTransportFactory {
 }
 
 /**
- * Core single-active multi-node SyncClipboard v3.3.4 engine + Binder IPC bridge.
+ * Upstream v3.3.5 (#645) ClipboardChangeToken equivalent:
+ * assigns a monotonic generation to each local clipboard event and cancels/skips
+ * superseded intermediate uploads during rapid clipboard bursts without affecting
+ * OTP capture or ShareActivity uploads.
+ */
+class ClipboardChangeGate {
+    private val generation = AtomicLong(0L)
+    private val jobLock = Any()
+    private var activeClipboardJob: Job? = null
+
+    fun nextGeneration(): Long = generation.incrementAndGet()
+
+    fun currentGeneration(): Long = generation.get()
+
+    fun isCurrent(token: Long): Boolean = generation.get() == token
+
+    fun replaceActiveJob(token: Long, job: Job): Boolean {
+        synchronized(jobLock) {
+            if (generation.get() != token) {
+                job.cancel()
+                return false
+            }
+            activeClipboardJob?.cancel()
+            activeClipboardJob = job
+            return true
+        }
+    }
+
+    fun clearIfCurrent(token: Long, job: Job) {
+        synchronized(jobLock) {
+            if (activeClipboardJob === job && generation.get() == token) {
+                activeClipboardJob = null
+            } else if (activeClipboardJob === job) {
+                activeClipboardJob = null
+            }
+        }
+    }
+
+    fun cancelActive() {
+        synchronized(jobLock) {
+            activeClipboardJob?.cancel()
+            activeClipboardJob = null
+        }
+    }
+}
+
+/**
+ * Core single-active multi-node SyncClipboard v3.3.4/v3.3.5 engine + Binder IPC bridge.
  */
 class SyncEngine(
     private val context: Context,
@@ -251,6 +302,7 @@ class SyncEngine(
     private val transportFactory: NodeTransportFactory = DefaultNodeTransportFactory(),
     private val recentHashDedup: RecentHashDedup = RecentHashDedup(),
     private val engineScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    val clipboardChangeGate: ClipboardChangeGate = ClipboardChangeGate(),
     private val onHideLauncherIconChanged: ((Boolean) -> Unit)? = null
 ) : SyncEngineController {
 
@@ -376,8 +428,19 @@ class SyncEngine(
 
         override fun onClipboardTextChanged(text: String?, isSensitive: Boolean, timestampMs: Long) {
             if (text.isNullOrEmpty()) return
-            engineScope.launch {
-                handleLocalClipboardText(text, isSensitive)
+            val token = clipboardChangeGate.nextGeneration()
+            val job = engineScope.launch(start = CoroutineStart.LAZY) {
+                val selfJob = coroutineContext[Job]
+                try {
+                    handleLocalClipboardText(text, isSensitive, token)
+                } finally {
+                    if (selfJob != null) {
+                        clipboardChangeGate.clearIfCurrent(token, selfJob)
+                    }
+                }
+            }
+            if (clipboardChangeGate.replaceActiveJob(token, job)) {
+                job.start()
             }
         }
 
@@ -388,11 +451,21 @@ class SyncEngine(
             fallbackText: String?,
             timestampMs: Long
         ) {
+            val token = clipboardChangeGate.nextGeneration()
+            clipboardChangeGate.cancelActive()
+
             val copiedFiles = mutableListOf<Pair<File, String>>()
-            val tempDir = File(context.cacheDir, "clipboard_in/${UUID.randomUUID()}").apply { mkdirs() }
+            val baseCache = context.cacheDir ?: File(System.getProperty("java.io.tmpdir"), "scx_cache")
+            val tempDir = File(baseCache, "clipboard_in/${UUID.randomUUID()}").apply { mkdirs() }
+            var abortedByBurst = false
             try {
                 if (fds != null) {
+                    val buffer = ByteArray(81920)
                     for (i in fds.indices) {
+                        if (!clipboardChangeGate.isCurrent(token)) {
+                            abortedByBurst = true
+                            break
+                        }
                         val pfd = fds[i]
                         val rawName = fileNames?.getOrNull(i).orEmpty()
                         val mime = mimeTypes?.getOrNull(i).orEmpty()
@@ -401,31 +474,55 @@ class SyncEngine(
                         runCatching {
                             ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
                                 FileOutputStream(dest).use { output ->
-                                    input.copyTo(output, bufferSize = 81920)
+                                    while (true) {
+                                        if (!clipboardChangeGate.isCurrent(token)) {
+                                            abortedByBurst = true
+                                            return@use
+                                        }
+                                        val read = input.read(buffer)
+                                        if (read <= 0) break
+                                        output.write(buffer, 0, read)
+                                    }
                                 }
                             }
-                            if (dest.exists() && dest.length() > 0L) {
+                            if (!abortedByBurst && dest.exists() && dest.length() > 0L) {
                                 copiedFiles += dest to mime
                             }
                         }
+                        if (abortedByBurst) break
                     }
                 }
             } finally {
                 fds?.forEach { runCatching { it.close() } }
             }
 
-            engineScope.launch {
+            if (abortedByBurst || !clipboardChangeGate.isCurrent(token)) {
+                tempDir.deleteRecursively()
+                return
+            }
+
+            val job = engineScope.launch(start = CoroutineStart.LAZY) {
+                val selfJob = coroutineContext[Job]
                 try {
+                    if (!clipboardChangeGate.isCurrent(token)) return@launch
                     if (copiedFiles.isEmpty()) {
                         if (!fallbackText.isNullOrEmpty()) {
-                            handleLocalClipboardText(fallbackText, isSensitive = false)
+                            handleLocalClipboardText(fallbackText, isSensitive = false, token = token)
                         }
                     } else {
-                        handleLocalClipboardFiles(copiedFiles)
+                        handleLocalClipboardFiles(copiedFiles, token = token)
                     }
                 } finally {
                     tempDir.deleteRecursively()
+                    if (selfJob != null) {
+                        clipboardChangeGate.clearIfCurrent(token, selfJob)
+                    }
                 }
+            }
+            if (clipboardChangeGate.replaceActiveJob(token, job)) {
+                job.start()
+            } else {
+                tempDir.deleteRecursively()
             }
         }
 
@@ -1098,7 +1195,8 @@ class SyncEngine(
         }
     }
 
-    private suspend fun handleLocalClipboardText(text: String, isSensitive: Boolean) {
+    private suspend fun handleLocalClipboardText(text: String, isSensitive: Boolean, token: Long) {
+        if (!clipboardChangeGate.isCurrent(token)) return
         val cfg = configStore.current
         if (!cfg.autoSyncEnabled || !cfg.autoUploadEnabled) return
 
@@ -1110,6 +1208,7 @@ class SyncEngine(
             return
         }
 
+        if (!clipboardChangeGate.isCurrent(token)) return
         if (!recentHashDedup.tryClaimHash(textHash)) {
             // Suppresses duplicate upload when user taps "复制验证码" within 10s of OTP capture.
             return
@@ -1117,23 +1216,30 @@ class SyncEngine(
 
         val session = activeSession ?: return
         withBoundedWakeLock("ClipTextUpload", MAX_WAKELOCK_MS) {
-            runCatching {
+            if (!clipboardChangeGate.isCurrent(token)) return@withBoundedWakeLock
+            try {
                 uploadTextInternal(session, text)
-            }.onFailure { err ->
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
                 updateStatus { it.copy(lastError = err.message) }
             }
         }
     }
 
-    private suspend fun handleLocalClipboardFiles(files: List<Pair<File, String>>) {
+    private suspend fun handleLocalClipboardFiles(files: List<Pair<File, String>>, token: Long) {
+        if (!clipboardChangeGate.isCurrent(token)) return
         val cfg = configStore.current
         if (!cfg.autoSyncEnabled || !cfg.autoUploadEnabled || files.isEmpty()) return
 
         val session = activeSession ?: return
         withBoundedWakeLock("ClipFileUpload", MAX_WAKELOCK_MS) {
-            runCatching {
+            if (!clipboardChangeGate.isCurrent(token)) return@withBoundedWakeLock
+            try {
                 uploadFilesInternal(session, files)
-            }.onFailure { err ->
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
                 updateStatus { it.copy(lastError = err.message) }
             }
         }
@@ -1296,6 +1402,11 @@ class SyncEngine(
                         webdav.uploadFile(profile.dataName, dataFile)
                     }
                     webdav.setProfile(profile)
+                } else {
+                    if (profile.hasData && dataFile != null && !profile.dataName.isNullOrBlank()) {
+                        session.transport.client.uploadFile(profile.dataName, dataFile)
+                    }
+                    session.transport.client.setProfile(profile)
                 }
             }
 
@@ -1315,6 +1426,8 @@ class SyncEngine(
                     lastError = null
                 )
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (err: Throwable) {
             nodeSelector.recordOutcome(session.node.id, success = false)
             historyStore.enqueueUpload(

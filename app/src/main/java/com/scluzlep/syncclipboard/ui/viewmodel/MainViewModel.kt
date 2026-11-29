@@ -3,6 +3,7 @@ package com.scluzlep.syncclipboard.ui.viewmodel
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.scluzlep.syncclipboard.BuildConfig
 import com.scluzlep.syncclipboard.SyncClipboardApp
 import com.scluzlep.syncclipboard.model.AppConfig
 import com.scluzlep.syncclipboard.model.EngineStatusSnapshot
@@ -20,7 +21,12 @@ import com.scluzlep.syncclipboard.protocol.GroupArchiveCodec
 import com.scluzlep.syncclipboard.service.XposedServiceBridge
 import com.scluzlep.syncclipboard.service.XposedServiceState
 import com.scluzlep.syncclipboard.tile.SyncToggleTileService
+import com.scluzlep.syncclipboard.update.AppUpdateManager
+import com.scluzlep.syncclipboard.update.ReleaseInfo
+import com.scluzlep.syncclipboard.update.UpdateCheckResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,6 +39,28 @@ enum class MainTab(val title: String, val subtitle: String) {
     NODES("节点", "多节点与选路策略"),
     HISTORY("历史", "当前节点剪贴板历史"),
     SETTINGS("设置", "同步限制、外观与关于")
+}
+
+sealed interface UpdateUiState {
+    data object Idle : UpdateUiState
+    data object Checking : UpdateUiState
+    data class UpToDate(val result: UpdateCheckResult) : UpdateUiState
+    data class UpdateAvailable(val result: UpdateCheckResult) : UpdateUiState
+    data class Downloading(
+        val release: ReleaseInfo,
+        val progressFraction: Float,
+        val downloadedBytes: Long,
+        val totalBytes: Long
+    ) : UpdateUiState
+    data class ReadyToInstall(
+        val release: ReleaseInfo,
+        val apkFile: File,
+        val canInstallPackages: Boolean
+    ) : UpdateUiState
+    data class Error(
+        val message: String,
+        val latestRelease: ReleaseInfo? = null
+    ) : UpdateUiState
 }
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -81,6 +109,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _actionFeedback = MutableStateFlow("")
     val actionFeedback: StateFlow<String> = _actionFeedback.asStateFlow()
+
+    private val updateManager = AppUpdateManager(appContext)
+    private var updateDownloadJob: Job? = null
+
+    private val _updateState = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
+    val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
 
     fun selectTab(tab: MainTab) {
         _selectedTab.value = tab
@@ -418,6 +452,131 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _actionFeedback.value = "配置导入成功"
         }.onFailure { err ->
             _actionFeedback.value = "配置导入失败：${err.message ?: err.javaClass.simpleName}"
+        }
+    }
+
+    fun checkForUpdates() {
+        val current = _updateState.value
+        if (current is UpdateUiState.Checking || current is UpdateUiState.Downloading) return
+        viewModelScope.launch {
+            _updateState.value = UpdateUiState.Checking
+            val res = updateManager.checkLatestRelease()
+            _updateState.value = res.fold(
+                onSuccess = { checkResult ->
+                    if (checkResult.hasUpdate) {
+                        UpdateUiState.UpdateAvailable(checkResult)
+                    } else {
+                        UpdateUiState.UpToDate(checkResult)
+                    }
+                },
+                onFailure = { err ->
+                    UpdateUiState.Error(
+                        message = "检查更新失败：${err.message ?: err.javaClass.simpleName}"
+                    )
+                }
+            )
+        }
+    }
+
+    fun startUpdateDownload() {
+        val release = when (val current = _updateState.value) {
+            is UpdateUiState.UpdateAvailable -> current.result.latest
+            is UpdateUiState.Error -> current.latestRelease
+            is UpdateUiState.UpToDate -> current.result.latest
+            else -> null
+        } ?: return
+
+        updateDownloadJob?.cancel()
+        _updateState.value = UpdateUiState.Downloading(
+            release = release,
+            progressFraction = 0f,
+            downloadedBytes = 0L,
+            totalBytes = release.apkSizeBytes
+        )
+        updateDownloadJob = viewModelScope.launch {
+            try {
+                val res = updateManager.downloadAndVerifyApk(release) { downloaded, total ->
+                    val fraction = if (total > 0L) {
+                        (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
+                    _updateState.value = UpdateUiState.Downloading(
+                        release = release,
+                        progressFraction = fraction,
+                        downloadedBytes = downloaded,
+                        totalBytes = total
+                    )
+                }
+                res.onSuccess { apkFile ->
+                    _updateState.value = UpdateUiState.ReadyToInstall(
+                        release = release,
+                        apkFile = apkFile,
+                        canInstallPackages = updateManager.canInstallPackages()
+                    )
+                    _actionFeedback.value = "已下载 ${release.tagName} 并通过 SHA-256 校验"
+                }.onFailure { err ->
+                    _updateState.value = UpdateUiState.Error(
+                        message = "下载或校验失败：${err.message ?: err.javaClass.simpleName}",
+                        latestRelease = release
+                    )
+                }
+            } catch (ce: CancellationException) {
+                _updateState.value = UpdateUiState.UpdateAvailable(
+                    UpdateCheckResult(
+                        currentVersionName = BuildConfig.VERSION_NAME,
+                        currentVersionCode = BuildConfig.VERSION_CODE,
+                        latest = release,
+                        hasUpdate = true
+                    )
+                )
+                throw ce
+            } finally {
+                updateDownloadJob = null
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        val current = _updateState.value as? UpdateUiState.Downloading ?: return
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        _updateState.value = UpdateUiState.UpdateAvailable(
+            UpdateCheckResult(
+                currentVersionName = BuildConfig.VERSION_NAME,
+                currentVersionCode = BuildConfig.VERSION_CODE,
+                latest = current.release,
+                hasUpdate = true
+            )
+        )
+        _actionFeedback.value = "已取消更新下载"
+    }
+
+    fun refreshInstallPermissionState() {
+        val ready = _updateState.value as? UpdateUiState.ReadyToInstall ?: return
+        val canInstall = updateManager.canInstallPackages()
+        if (ready.canInstallPackages != canInstall) {
+            _updateState.value = ready.copy(canInstallPackages = canInstall)
+        }
+    }
+
+    fun installDownloadedUpdateOrRequestPermission() {
+        val ready = _updateState.value as? UpdateUiState.ReadyToInstall ?: return
+        if (updateManager.canInstallPackages()) {
+            _updateState.value = ready.copy(canInstallPackages = true)
+            runCatching {
+                appContext.startActivity(updateManager.buildInstallApkIntent(ready.apkFile))
+            }.onFailure { err ->
+                _actionFeedback.value = "拉起系统安装器失败：${err.message ?: err.javaClass.simpleName}"
+            }
+        } else {
+            _updateState.value = ready.copy(canInstallPackages = false)
+            runCatching {
+                appContext.startActivity(updateManager.buildManageUnknownAppSourcesIntent())
+                _actionFeedback.value = "请开启“允许安装未知应用”后返回继续安装"
+            }.onFailure { err ->
+                _actionFeedback.value = "无法打开未知来源安装权限设置：${err.message ?: err.javaClass.simpleName}"
+            }
         }
     }
 }

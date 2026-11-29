@@ -92,6 +92,7 @@ jobs:
           echo "$MANIFEST_TREE" | grep -q "com.scluzlep.syncclipboard.ui.ShareActivity"
           echo "$MANIFEST_TREE" | grep -q "com.scluzlep.syncclipboard.tile.SyncToggleTileService"
           echo "$MANIFEST_TREE" | grep -q "android.permission.ACCESS_LOCAL_NETWORK"
+          echo "$MANIFEST_TREE" | grep -q "android.permission.REQUEST_INSTALL_PACKAGES"
           if echo "$MANIFEST_TREE" | grep -q "android.permission.RECEIVE_SMS"; then
             echo "::error::RECEIVE_SMS permission must not be present"
             exit 1
@@ -289,6 +290,7 @@ jobs:
           echo "$MANIFEST_TREE" | grep -q "com.scluzlep.syncclipboard.service.SyncClipboardEngineService"
           echo "$MANIFEST_TREE" | grep -q "com.scluzlep.syncclipboard.ui.ShareActivity"
           echo "$MANIFEST_TREE" | grep -q "com.scluzlep.syncclipboard.tile.SyncToggleTileService"
+          echo "$MANIFEST_TREE" | grep -q "android.permission.REQUEST_INSTALL_PACKAGES"
           if echo "$MANIFEST_TREE" | grep -q "xposedminversion"; then
             echo "::error::Legacy xposedminversion metadata present in release APK"
             exit 1
@@ -380,7 +382,7 @@ jobs:
 
           - Xposed API: libxposed API 102
           - Scope: \`com.android.systemui\`, \`system\`
-          - Protocol: SyncClipboard v3.3.4 Official + SignalR + WebDAV
+          - Protocol: SyncClipboard v3.3.5 Official + SignalR + WebDAV
           - APK: \`${{ steps.sign.outputs.apk_name }}\`
           - Signer SHA-256: \`${{ steps.sign.outputs.cert_sha256 }}\`
 

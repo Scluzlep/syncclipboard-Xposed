@@ -32,6 +32,7 @@ import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * `com.android.systemui` (main process only) clipboard I/O bridge & overlay suppressor.
@@ -72,6 +73,7 @@ object ClipboardHooker {
     private val appAttached = AtomicBoolean(false)
     private val listenerRegistered = AtomicBoolean(false)
     private val unlockReceiverRegistered = AtomicBoolean(false)
+    private val clipChangeGeneration = AtomicLong(0L)
 
     @Volatile
     private var moduleRef: XposedInterface? = null
@@ -349,7 +351,9 @@ object ClipboardHooker {
             return
         }
 
+        val gen = clipChangeGeneration.incrementAndGet()
         clipExecutor.execute {
+            if (clipChangeGeneration.get() != gen) return@execute
             val cm = app.getSystemService(ClipboardManager::class.java) ?: return@execute
             val clip = runCatching { cm.primaryClip }.getOrNull() ?: return@execute
             val desc = clip.description ?: return@execute
@@ -357,6 +361,7 @@ object ClipboardHooker {
             if (!ignoreSuppression && extras?.getBoolean(EXTRA_SYNC_ORIGIN, false) == true) {
                 return@execute
             }
+            if (clipChangeGeneration.get() != gen) return@execute
 
             val isSensitive = extras?.getBoolean(
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -370,6 +375,7 @@ object ClipboardHooker {
             val uris = mutableListOf<Uri>()
             val textParts = mutableListOf<String>()
             for (i in 0 until clip.itemCount) {
+                if (clipChangeGeneration.get() != gen) return@execute
                 val item = clip.getItemAt(i) ?: continue
                 val itemUri = item.uri
                 if (itemUri != null) {
@@ -382,6 +388,7 @@ object ClipboardHooker {
                 }
             }
 
+            if (clipChangeGeneration.get() != gen) return@execute
             val combinedText = textParts.joinToString("\n")
             val bridge = engineBridge
             if (bridge == null) {
@@ -397,13 +404,16 @@ object ClipboardHooker {
             }
 
             if (uris.isNotEmpty()) {
-                forwardUrisToBridge(app, bridge, desc, uris, combinedText, nowMs)
+                forwardUrisToBridge(app, bridge, desc, uris, combinedText, nowMs, gen)
             } else if (combinedText.isNotEmpty()) {
+                if (clipChangeGeneration.get() != gen) return@execute
                 runCatching {
                     bridge.onClipboardTextChanged(combinedText, isSensitive, nowMs)
                 }.onFailure {
-                    pendingClip = PendingClip.Text(combinedText, isSensitive, nowMs)
-                    scheduleReconnect("onClipboardTextChangedFailed")
+                    if (clipChangeGeneration.get() == gen) {
+                        pendingClip = PendingClip.Text(combinedText, isSensitive, nowMs)
+                        scheduleReconnect("onClipboardTextChangedFailed")
+                    }
                 }
             }
         }
@@ -413,19 +423,23 @@ object ClipboardHooker {
         val pending = pendingClip ?: return
         pendingClip = null
         val app = systemUiApp ?: return
+        val gen = clipChangeGeneration.get()
         when (pending) {
             is PendingClip.Text -> {
+                if (clipChangeGeneration.get() != gen) return
                 runCatching {
                     bridge.onClipboardTextChanged(pending.text, pending.isSensitive, pending.timestampMs)
                 }.onFailure {
-                    pendingClip = pending
+                    if (clipChangeGeneration.get() == gen) {
+                        pendingClip = pending
+                    }
                 }
             }
 
             is PendingClip.Uris -> {
                 val uris = pending.uriStrings.mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
                 if (uris.isNotEmpty()) {
-                    forwardUrisToBridge(app, bridge, null, uris, pending.fallbackText, pending.timestampMs)
+                    forwardUrisToBridge(app, bridge, null, uris, pending.fallbackText, pending.timestampMs, gen)
                 }
             }
         }
@@ -437,7 +451,8 @@ object ClipboardHooker {
         desc: ClipDescription?,
         uris: List<Uri>,
         fallbackText: String,
-        timestampMs: Long
+        timestampMs: Long,
+        gen: Long
     ) {
         val tempFiles = mutableListOf<File>()
         val fds = mutableListOf<ParcelFileDescriptor>()
@@ -445,12 +460,13 @@ object ClipboardHooker {
         val mimes = mutableListOf<String>()
 
         try {
-            uris.forEachIndexed { idx, uri ->
+            for ((idx, uri) in uris.withIndex()) {
+                if (clipChangeGeneration.get() != gen) return
                 val mime = resolveMimeType(app, desc, uri, idx)
                 val name = resolveFileName(app, uri, mime, idx)
                 val tmp = File(app.cacheDir, "scx_clip_${UUID.randomUUID()}")
-                val copied = copyUriToTempFile(app, uri, tmp)
-                if (copied) {
+                val copied = copyUriToTempFile(app, uri, tmp, gen)
+                if (copied && clipChangeGeneration.get() == gen) {
                     val pfd = ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY)
                     tempFiles.add(tmp)
                     fds.add(pfd)
@@ -458,9 +474,11 @@ object ClipboardHooker {
                     mimes.add(mime)
                 } else {
                     runCatching { tmp.delete() }
+                    if (clipChangeGeneration.get() != gen) return
                 }
             }
 
+            if (clipChangeGeneration.get() != gen) return
             if (fds.isNotEmpty()) {
                 bridge.onClipboardFilesChanged(fds, names, mimes, fallbackText, timestampMs)
             } else if (fallbackText.isNotEmpty()) {
@@ -475,14 +493,21 @@ object ClipboardHooker {
         }
     }
 
-    private fun copyUriToTempFile(app: Application, uri: Uri, dest: File): Boolean = runCatching {
+    private fun copyUriToTempFile(app: Application, uri: Uri, dest: File, gen: Long): Boolean = runCatching {
+        if (clipChangeGeneration.get() != gen) return@runCatching false
         app.contentResolver.openInputStream(uri)?.use { input ->
             dest.outputStream().use { output ->
                 val buffer = ByteArray(16 * 1024)
                 var total = 0L
                 while (true) {
+                    if (clipChangeGeneration.get() != gen) {
+                        return@runCatching false
+                    }
                     val read = input.read(buffer)
                     if (read <= 0) break
+                    if (clipChangeGeneration.get() != gen) {
+                        return@runCatching false
+                    }
                     total += read
                     if (total > MAX_SINGLE_FILE_BYTES) {
                         return@runCatching false
@@ -491,7 +516,7 @@ object ClipboardHooker {
                 }
                 output.flush()
             }
-            true
+            clipChangeGeneration.get() == gen
         } ?: false
     }.getOrDefault(false)
 

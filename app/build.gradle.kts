@@ -11,8 +11,8 @@ android {
         applicationId = "com.scluzlep.syncclipboard"
         minSdk = 28
         targetSdk = 36
-        versionCode = System.getenv("SYNCCLIPBOARD_VERSION_CODE")?.toIntOrNull() ?: 1000001
-        versionName = System.getenv("SYNCCLIPBOARD_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0.0"
+        versionCode = System.getenv("SYNCCLIPBOARD_VERSION_CODE")?.toIntOrNull() ?: 1000002
+        versionName = System.getenv("SYNCCLIPBOARD_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0.1"
     }
 
     buildFeatures {
